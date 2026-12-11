@@ -331,23 +331,197 @@ fn a_rotation_of_a_vault_without_the_public_key_of_the_account_is_refused() {
     );
 }
 
+/// The UUID of nobody, which the Bitwarden SDK says that the items of a rotation are encrypted for.
+const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
+
+/// An account of [`account_with_items`] with the keys of encryption version 2, which the Bitwarden
+/// SDK registers every account with. Returns the token of the account and its ID.
+fn account_of_version_2(
+    client: &Client<MemoryFileSystem>,
+    fs: &MemoryFileSystem,
+) -> (String, String) {
+    let (token, user_id) = account_with_items(client);
+    let mut file = vault_file(fs, &user_id);
+    let profile = &mut file["sync"]["profile"];
+    profile["privateKey"] = json!("7.privateKey");
+    profile["accountKeys"] = json!({
+        "publicKeyEncryptionKeyPair": {
+            "wrappedPrivateKey": "7.privateKey",
+            "publicKey": "publicKey",
+            "signedPublicKey": "signedPublicKey",
+        },
+        "signatureKeyPair": {"wrappedSigningKey": "7.signingKey", "verifyingKey": "verifyingKey"},
+        "securityState": {"securityState": "securityState", "securityVersion": 2},
+    });
+    replace_vault_file(fs, &user_id, &file);
+    (token, user_id)
+}
+
+/// What the Bitwarden SDK sends to rotate the user key of an account of encryption version 2 along
+/// with its master password, as [`rotation`] does: the keys of that version encrypted with the new
+/// key, which `label` tells apart, every item encrypted for nobody, and the IDs of the key before,
+/// of [`account_with_items`], and of the new one, which the new master password unlocks.
+fn rotation_of_version_2(vault: &Value, label: &str) -> Value {
+    let mut rotation = rotation(vault, NIL_UUID, label);
+    let private_key = format!("7.{label}PrivateKey");
+    rotation["accountKeys"] = json!({
+        "userKeyEncryptedAccountPrivateKey": private_key,
+        "accountPublicKey": "publicKey",
+        "publicKeyEncryptionKeyPair": {
+            "wrappedPrivateKey": private_key,
+            "publicKey": "publicKey",
+            "signedPublicKey": format!("{label}SignedPublicKey"),
+        },
+        "signatureKeyPair": {
+            "signatureAlgorithm": "mldsa44",
+            "wrappedSigningKey": format!("7.{label}SigningKey"),
+            "verifyingKey": "verifyingKey",
+        },
+        "securityState": {"securityState": format!("{label}SecurityState"), "securityVersion": 2},
+    });
+    let new_key_id = format!("{label}-key-id");
+    unlock(&mut rotation)["containedKeyId"] = json!(new_key_id);
+    rotation["oldUserKeyId"] = json!("key-id");
+    rotation["newUserKeyId"] = json!(new_key_id);
+    rotation
+}
+
 #[test]
-fn a_rotation_of_an_account_that_has_keys_for_signing_is_refused() {
+fn a_rotation_finds_nothing_else_that_the_user_key_is_shared_with() {
+    let (client, _) = Client::in_memory(ClientKind::Browser);
+    let (token, _) = client.register_and_log_in();
+
+    let data = client.get("accounts/key-management/key-rotation-data", &token);
+
+    // No organization, emergency access, passkey or trusted device has the new key encrypted for it.
+    assert_eq!(data.code, 200);
+    let none = json!({
+        "object": "keyRotationData",
+        "organizationPasswordResetKeyData": [],
+        "emergencyAccessKeyData": [],
+        "trustedDeviceKeyData": [],
+        "passkeyKeyData": [],
+    });
+    assert_eq!(body(&data), none);
+}
+
+#[test]
+fn a_rotation_of_an_account_of_encryption_version_2_encrypts_its_key_for_signing_again() {
     let (client, fs) = Client::in_memory(ClientKind::Browser);
-    let (token, user_id) = client.register_and_log_in();
+    let (token, user_id) = account_of_version_2(&client, &fs);
+    let before = sync(&client, &token);
+
+    let rotated = rotate(&client, &token, rotation_of_version_2(&before, "rotated"));
+
+    assert_eq!(rotated.code, 200, "{:?}", rotated.json());
+    // The key pairs stay the same, and the keys of the account are encrypted with the new key.
+    let keys = json!({
+        "publicKeyEncryptionKeyPair": {
+            "wrappedPrivateKey": "7.rotatedPrivateKey",
+            "publicKey": "publicKey",
+            "signedPublicKey": "rotatedSignedPublicKey",
+        },
+        "signatureKeyPair": {"wrappedSigningKey": "7.rotatedSigningKey", "verifyingKey": "verifyingKey"},
+        "securityState": {"securityState": "rotatedSecurityState", "securityVersion": 2},
+    });
+    let login = body(&client.log_in(EMAIL, NEW_HASH));
+    assert_eq!(login["Key"], "2.rotatedUserKey");
+    assert_eq!(login["PrivateKey"], "7.rotatedPrivateKey");
+    assert_eq!(login["AccountKeys"], keys);
+    let new_token = login["access_token"].as_str().unwrap();
+    let after = sync(&client, new_token);
+    assert_eq!(after["profile"]["accountKeys"], keys);
+    assert_eq!(after["profile"]["privateKey"], "7.rotatedPrivateKey");
+    assert_eq!(after["ciphers"][0]["name"], "2.rotated");
+    assert_eq!(after["folders"][0]["name"], "2.rotatedFolder");
+    // The ID of the new key is recorded, which items are checked against from now on.
+    assert_eq!(after["userDecryption"]["userKeyId"], "rotated-key-id");
+    let item = |key_id| json!({"type": 1, "name": "2.item", "encryptedByKeyId": key_id});
+    assert_eq!(
+        client
+            .send("POST", "ciphers", new_token, item("key-id"))
+            .code,
+        400
+    );
+    assert_eq!(
+        client
+            .send("POST", "ciphers", new_token, item("rotated-key-id"))
+            .code,
+        200
+    );
+    assert_eq!(
+        vault_file(&fs, &user_id)["sync"]["profile"]["accountKeys"],
+        keys
+    );
+}
+
+#[test]
+fn a_rotation_of_an_account_of_encryption_version_2_is_refused_unless_it_keeps_its_keys() {
+    let (client, fs) = Client::in_memory(ClientKind::Browser);
+    let (token, user_id) = account_of_version_2(&client, &fs);
     let vault = sync(&client, &token);
-    let mut file = vault_file(&fs, &user_id);
-    let keys = &mut file["sync"]["profile"]["accountKeys"];
-    keys["signatureKeyPair"] = json!({"wrappedSigningKey": "7.x", "verifyingKey": "x"});
-    keys["securityState"] = json!({"securityState": "x", "securityVersion": 2});
-    replace_vault_file(&fs, &user_id, &file);
+    let full = rotation_of_version_2(&vault, "rotated");
+    let changed = |change: &dyn Fn(&mut Value)| {
+        let mut rotation = full.clone();
+        change(&mut rotation);
+        rotation
+    };
+    let left_out =
+        "The key for signing of the account has to be encrypted with the new user key as well.";
+    let cases = [
+        (
+            changed(&|r| r["accountKeys"]["signatureKeyPair"] = Value::Null),
+            left_out,
+        ),
+        (
+            changed(&|r| r["accountKeys"]["securityState"] = Value::Null),
+            left_out,
+        ),
+        (
+            changed(&|r| {
+                r["accountKeys"]["publicKeyEncryptionKeyPair"]["signedPublicKey"] = Value::Null
+            }),
+            left_out,
+        ),
+        (
+            changed(&|r| r["accountKeys"]["signatureKeyPair"]["verifyingKey"] = json!("other")),
+            "The key pair for signing of the account has to stay the same.",
+        ),
+        // Another device rotated the key since the client synced.
+        (
+            changed(&|r| r["oldUserKeyId"] = json!("other-key-id")),
+            "The user key being rotated is not the current user key. Sync and try again.",
+        ),
+        (
+            changed(&|r| unlock(r)["containedKeyId"] = json!("other-key-id")),
+            "The master password has to unlock the new user key.",
+        ),
+    ];
+    let file = vault_file(&fs, &user_id);
 
-    let response = rotate(&client, &token, rotation(&vault, &user_id, "rotated"));
+    for (refused, reason) in cases {
+        let response = rotate(&client, &token, refused);
 
-    // The rotation does not encrypt the key for signing again, which the new key would not unlock.
+        assert_eq!(response.code, 400);
+        assert_eq!(message(&response), reason);
+    }
+    assert_eq!(vault_file(&fs, &user_id), file);
+    assert_eq!(client.log_in(EMAIL, PASSWORD_HASH).code, 200);
+}
+
+#[test]
+fn a_rotation_that_would_give_an_account_the_keys_of_encryption_version_2_is_refused() {
+    let (client, fs) = Client::in_memory(ClientKind::Browser);
+    let (token, user_id) = account_with_items(&client);
+    let vault = sync(&client, &token);
+    let file = vault_file(&fs, &user_id);
+
+    let response = rotate(&client, &token, rotation_of_version_2(&vault, "rotated"));
+
+    // The SDK upgrades the keys of an account only with a feature flag that is never reported.
     assert_eq!(response.code, 400);
-    let refused = "A local vault does not rotate the keys of encryption version 2, which come with \
-                   signing keys.";
+    let refused = "A local vault does not give an account the keys of encryption version 2 in a \
+                   rotation.";
     assert_eq!(message(&response), refused);
     assert_eq!(vault_file(&fs, &user_id), file);
     assert_eq!(client.log_in(EMAIL, PASSWORD_HASH).code, 200);

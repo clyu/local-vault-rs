@@ -656,6 +656,9 @@ fn account_route<'a>(method: &str, path: &[&'a str]) -> Option<AccountRoute<'a>>
         ("POST", ["accounts", "password"]) => R::ChangePassword,
         ("POST", ["accounts", "kdf"]) => R::UpdateKdf,
         ("POST", ["accounts", "key-management", "user-key-id"]) => R::RecordUserKeyId,
+        ("GET", ["accounts", "key-management", "key-rotation-data"]) => {
+            R::Constant(key_rotation_data())
+        }
         ("POST", ["accounts", "key-management", "rotate-user-account-keys"]) => {
             R::RotateUserAccountKeys
         }
@@ -693,6 +696,19 @@ fn is_api_word(segment: &str) -> bool {
     first.is_ascii_lowercase()
         && middle.iter().all(|b| b.is_ascii_lowercase() || *b == b'-')
         && (last.is_ascii_lowercase() || last.is_ascii_digit())
+}
+
+/// What else the user key of an account is shared with, which a rotation of the user key encrypts
+/// the new key for as well: organizations that can recover the account, emergency access, passkeys
+/// and trusted devices. An account of a local vault has none of them.
+fn key_rotation_data() -> Value {
+    json!({
+        "object": "keyRotationData",
+        "organizationPasswordResetKeyData": [],
+        "emergencyAccessKeyData": [],
+        "trustedDeviceKeyData": [],
+        "passkeyKeyData": [],
+    })
 }
 
 /// No feature flags are reported, which keeps a client on the code paths that go through the

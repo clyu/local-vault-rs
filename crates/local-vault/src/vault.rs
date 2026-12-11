@@ -37,6 +37,9 @@ const BYTES_PER_MB: u64 = 1024 * 1024;
 /// nanoseconds. The same allowance the server makes, for dates that lose precision on their way.
 const OUT_OF_DATE_TOLERANCE_NANOS: i128 = 1_000_000_000;
 
+/// The UUID of nobody, which the Bitwarden SDK says that the items of a rotation are encrypted for.
+const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
+
 /// What a request for an item has that is about the request and not about the item.
 const REQUEST_FIELDS: [&str; 4] = [
     "lastKnownRevisionDate",
@@ -788,7 +791,9 @@ fn attachments_of(body: &JsonObject, existing: Option<&JsonObject>) -> Value {
 /// has to come with the key of each of its attachments that has one. A folder is taken as it
 /// comes: the rotation does not say which version of it the client encrypted again, so a name that
 /// another device gave it since is replaced. The rotation does not say which key an item was
-/// encrypted with by the ID of the key that the vault has: it says that of the new key.
+/// encrypted with by the ID of the key that the vault has: it says that of the new key. The
+/// Bitwarden SDK says that the items of a rotation are encrypted for nobody, by the nil UUID: they
+/// are those of the vault by their IDs.
 pub(crate) fn with_rotated_items(
     vault: &JsonObject,
     data: &JsonObject,
@@ -800,7 +805,8 @@ pub(crate) fn with_rotated_items(
     let folders = rotated(vault, data, FOLDERS).ok_or_else(not_all_rotated)?;
     let mut rotated_ciphers = Vec::new();
     for (existing, cipher) in &ciphers {
-        if is_encrypted_for_another(cipher, user_id) {
+        let is_for_nobody = string(cipher, "encryptedFor") == Some(NIL_UUID);
+        if !is_for_nobody && is_encrypted_for_another(cipher, user_id) {
             return Err(bad_request(ENCRYPTED_FOR_ANOTHER_MESSAGE));
         }
         if is_out_of_date(existing, string(cipher, "lastKnownRevisionDate")) {

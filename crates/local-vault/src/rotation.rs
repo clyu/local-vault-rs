@@ -11,8 +11,14 @@
 //! would stay encrypted with a key that the vault no longer has, and so is one that leaves out the
 //! key of an attachment. The key pair of the account stays the same, which a vault that has no
 //! public key of the account cannot tell, as does how the master key is derived. The account gets
-//! a new security stamp, and has no recorded ID of its user key until a client records that of the
-//! new one.
+//! a new security stamp. The Bitwarden SDK says the ID of the new key, which is recorded, and that
+//! of the key before, which has to be the one that the vault has recorded: a client that rotates
+//! another one has not synced since another device rotated it. Without the ID of the new key, the
+//! account has no recorded ID of its user key until a client records it.
+//!
+//! The SDK first asks what else the user key is shared with, to encrypt the new one for it as well
+//! (`GET accounts/key-management/key-rotation-data`): organizations that can recover the account,
+//! emergency access, passkeys and trusted devices, of which an account of a local vault has none.
 //!
 //! The vault says which rotation made its user key: when and by which device (see
 //! [`KeyRotation`]). A device that does not have the rotation yet still writes with the key
@@ -25,22 +31,29 @@
 //! were issued before it are refused, so that the client, which still has the key before, does
 //! not write with it: it logs the account out, to be logged in to with the new master password.
 //!
-//! The new key is one of encryption version 1 (AES-CBC with HMAC), as the one before. A rotation
-//! that comes with keys of version 2, a key pair for signing and the security state of the account,
-//! is refused, and so is a rotation of an account that has them: the key for signing is encrypted
-//! with the user key as well, and the rotation would leave it encrypted with the key before.
+//! The new key is of the encryption version of the one before: 1 (AES-CBC with HMAC), or 2, which
+//! the SDK registers accounts with, and rotates. An account of version 2 has a key pair for signing
+//! as well, whose key for signing is encrypted with the user key: a rotation of such an account is
+//! refused unless it comes with that key encrypted with the new one, and the same verifying key, as
+//! the key pair for signing stays the same, as the other one does. It comes with the public key of
+//! the account signed with it, and the security state of the account, which are taken as they
+//! come. A rotation that would give an account of version 1 the keys of version 2 is refused: the
+//! local vault does not upgrade an account, which the SDK does only with a feature flag that is
+//! never reported.
 
 use serde_json::{Value, json};
 
 use crate::account::{
     KEY_PASSWORD_VERIFIER, KEY_USER_KEY_ROTATION, is_password_hash, master_password_unlock,
-    profile, user_key_rotation,
+    profile, recorded_user_key_id, user_key_rotation,
 };
 use crate::fs::FileSystem;
-use crate::http::{LocalRequest, bad_request, invalid_request_response, ok_empty_response};
+use crate::http::{
+    LocalRequest, LocalResponse, bad_request, invalid_request_response, ok_empty_response,
+};
 use crate::json::{
-    JsonObject, element, int, int_or_null, into_object, obj, string, string_or_null, with_fields,
-    without_fields,
+    JsonObject, element, eq_ignore_case, int, int_or_null, into_object, is_blank, obj, string,
+    string_or_null, with_fields, without_fields,
 };
 use crate::kdf::is_same_kdf;
 use crate::merge::KeyRotation;
@@ -55,8 +68,15 @@ const UNLOCK_CHANGED_MESSAGE: &str =
     "The master key has to be derived the same way after the rotation as before it.";
 const KEY_PAIR_CHANGED_MESSAGE: &str = "The key pair of the account has to stay the same.";
 const NO_KEY_PAIR_MESSAGE: &str = "The vault has no key pair of the account to keep.";
-const SIGNING_KEYS_MESSAGE: &str =
-    "A local vault does not rotate the keys of encryption version 2, which come with signing keys.";
+const UPGRADE_MESSAGE: &str =
+    "A local vault does not give an account the keys of encryption version 2 in a rotation.";
+const SIGNING_KEY_LEFT_OUT_MESSAGE: &str =
+    "The key for signing of the account has to be encrypted with the new user key as well.";
+const SIGNING_KEY_PAIR_CHANGED_MESSAGE: &str =
+    "The key pair for signing of the account has to stay the same.";
+const NOT_CURRENT_USER_KEY_MESSAGE: &str =
+    "The user key being rotated is not the current user key. Sync and try again.";
+const OTHER_UNLOCKED_KEY_MESSAGE: &str = "The master password has to unlock the new user key.";
 
 /// The master password that a rotation comes with (`masterPasswordUnlockData`).
 struct MasterPassword<'a> {
@@ -125,6 +145,100 @@ impl<'a> KeyPair<'a> {
     }
 }
 
+/// The keys of encryption version 2 that a rotation comes with besides the key pair: the key for
+/// signing encrypted with the new user key and its verifying key (`signatureKeyPair`), the public
+/// key of the account signed with that key, and the security state of the account.
+struct SigningKeys<'a> {
+    wrapped_signing_key: &'a str,
+    verifying_key: &'a str,
+    signed_public_key: &'a str,
+    /// In the form that the profile has it in.
+    security_state: Value,
+}
+
+impl<'a> SigningKeys<'a> {
+    /// Reads them from the account keys of a rotation, or returns `None` if any of them is
+    /// missing.
+    fn read(keys: &'a JsonObject) -> Option<Self> {
+        let signature = obj(keys, "signatureKeyPair")?;
+        let security = obj(keys, "securityState")?;
+        let pair = obj(keys, "publicKeyEncryptionKeyPair")?;
+        Some(Self {
+            wrapped_signing_key: string(signature, "wrappedSigningKey")?,
+            verifying_key: string(signature, "verifyingKey")?,
+            signed_public_key: string(pair, "signedPublicKey")?,
+            security_state: json!({
+                "securityState": string(security, "securityState")?,
+                "securityVersion": int(security, "securityVersion")?,
+            }),
+        })
+    }
+
+    /// Returns those of a rotation of an account with the keys, `None` for an account of
+    /// encryption version 1, or the response that refuses the rotation (see the documentation of
+    /// this module).
+    fn of_rotation(
+        account_keys: Option<&JsonObject>,
+        keys: &'a JsonObject,
+    ) -> Result<Option<Self>, LocalResponse> {
+        let Some(account_keys) = account_keys.filter(|keys| has_signing_keys(keys)) else {
+            if has_signing_keys(keys) {
+                return Err(bad_request(UPGRADE_MESSAGE));
+            }
+            return Ok(None);
+        };
+        let signing_keys =
+            Self::read(keys).ok_or_else(|| bad_request(SIGNING_KEY_LEFT_OUT_MESSAGE))?;
+        let pair = obj(account_keys, "signatureKeyPair");
+        let verifying_key = pair.and_then(|pair| string(pair, "verifyingKey"));
+        if verifying_key != Some(signing_keys.verifying_key) {
+            return Err(bad_request(SIGNING_KEY_PAIR_CHANGED_MESSAGE));
+        }
+        Ok(Some(signing_keys))
+    }
+}
+
+/// The IDs of user keys that the Bitwarden SDK sends with a rotation: that of the key before
+/// (`oldUserKeyId`), that of the new one (`newUserKeyId`), and that of the key that the master key
+/// unlocks (`containedKeyId`), which is the new one.
+struct UserKeyIds<'a> {
+    before: Option<&'a str>,
+    new: Option<&'a str>,
+    unlocked: Option<&'a str>,
+}
+
+impl<'a> UserKeyIds<'a> {
+    /// Reads them from a rotation and the data that its master password unlocks with.
+    fn read(body: &'a JsonObject, unlock_data: Option<&'a JsonObject>) -> Self {
+        let id = |object: Option<&'a JsonObject>, key| {
+            object
+                .and_then(|object| string(object, key))
+                .filter(|id| !is_blank(id))
+        };
+        Self {
+            before: id(Some(body), "oldUserKeyId"),
+            new: id(Some(body), "newUserKeyId"),
+            unlocked: id(unlock_data, "containedKeyId"),
+        }
+    }
+
+    /// Returns the response that refuses the rotation for the IDs, or `None` if they are right,
+    /// or not there to tell by.
+    fn refusal(&self, vault: &JsonObject) -> Option<LocalResponse> {
+        let differ = |id: Option<&str>, other: Option<&str>| {
+            id.zip(other)
+                .is_some_and(|(id, other)| !eq_ignore_case(id, other))
+        };
+        if differ(self.before, recorded_user_key_id(vault)) {
+            return Some(bad_request(NOT_CURRENT_USER_KEY_MESSAGE));
+        }
+        if differ(self.unlocked, self.new) {
+            return Some(bad_request(OTHER_UNLOCKED_KEY_MESSAGE));
+        }
+        None
+    }
+}
+
 impl<F: FileSystem, P: Platform> LocalServer<F, P> {
     /// Replaces the user key of the account with the one that the client made, along with what the
     /// client encrypted again with it, and the master password that unlocks it (see the
@@ -153,9 +267,9 @@ impl<F: FileSystem, P: Platform> LocalServer<F, P> {
         if !unlock.is_some_and(|unlock| master_password.is_derived_as(unlock)) {
             return Ok(bad_request(UNLOCK_CHANGED_MESSAGE));
         }
-        let account_keys = obj(&profile(vault), "accountKeys").cloned();
-        if has_signing_keys(keys) || account_keys.as_ref().is_some_and(has_signing_keys) {
-            return Ok(bad_request(SIGNING_KEYS_MESSAGE));
+        let user_key_ids = UserKeyIds::read(&body, unlock_data);
+        if let Some(refusal) = user_key_ids.refusal(vault) {
+            return Ok(refusal);
         }
         // The key pair stays the same, which is told by the public key that the vault has.
         let Some(public_key) = public_key_of(vault) else {
@@ -164,24 +278,34 @@ impl<F: FileSystem, P: Platform> LocalServer<F, P> {
         if public_key != key_pair.public_key {
             return Ok(bad_request(KEY_PAIR_CHANGED_MESSAGE));
         }
+        let account_keys = obj(&profile(vault), "accountKeys").cloned();
+        let signing_keys = match SigningKeys::of_rotation(account_keys.as_ref(), keys) {
+            Ok(signing_keys) => signing_keys,
+            Err(refusal) => return Ok(refusal),
+        };
         let updated = match with_rotated_items(vault, data, user_id, &self.now()) {
             Ok(updated) => updated,
             Err(refusal) => return Ok(refusal),
         };
-        let updated = self.with_new_user_key(&updated, master_password, &key_pair);
+        let keys = RotatedKeys {
+            pair: key_pair,
+            signing: signing_keys,
+            user_key_id: user_key_ids.new,
+        };
+        let updated = self.with_new_user_key(&updated, master_password, &keys);
         self.save(user_id, vault, &updated).await?;
         Ok(ok_empty_response())
     }
 
-    /// Returns the vault with the new user key: the master password that unlocks it, the private
-    /// key encrypted with it, and the rotation that made it, which this device makes now. The
-    /// account gets a new security stamp, and loses the ID of its user key, which is that of the
-    /// key before.
+    /// Returns the vault with the new user key: the master password that unlocks it, the keys
+    /// encrypted with it, and the rotation that made it, which this device makes now. The account
+    /// gets a new security stamp, and the ID of the new key in place of that of the key before, or
+    /// none if the rotation does not say it.
     fn with_new_user_key(
         &self,
         vault: &JsonObject,
         master_password: MasterPassword<'_>,
-        key_pair: &KeyPair<'_>,
+        keys: &RotatedKeys<'_>,
     ) -> JsonObject {
         let now_millis = self.platform.now_millis();
         let previous = user_key_rotation(vault);
@@ -204,10 +328,10 @@ impl<F: FileSystem, P: Platform> LocalServer<F, P> {
                 ("key", Value::from(master_password.user_key)),
                 ("masterPasswordHint", string_or_null(master_password.hint)),
                 ("securityStamp", Value::String(self.new_id())),
-                ("privateKey", Value::from(key_pair.wrapped_private_key)),
+                ("privateKey", Value::from(keys.pair.wrapped_private_key)),
                 (
                     "accountKeys",
-                    Value::Object(with_key_pair(&account_keys, key_pair)),
+                    Value::Object(with_rotated_keys(&account_keys, keys)),
                 ),
             ],
         );
@@ -220,6 +344,10 @@ impl<F: FileSystem, P: Platform> LocalServer<F, P> {
                 Value::Object(master_password.unlock),
             )],
         );
+        let user_decryption = match keys.user_key_id {
+            Some(id) => with_fields(&user_decryption, [("userKeyId", Value::from(id))]),
+            None => user_decryption,
+        };
         let sync = with_fields(
             &sync,
             [
@@ -252,21 +380,48 @@ fn public_key_of(vault: &JsonObject) -> Option<&str> {
     string(pair, "publicKey")
 }
 
-/// Returns the keys of the account, as the profile has them, with the key pair.
-fn with_key_pair(account_keys: &JsonObject, key_pair: &KeyPair<'_>) -> JsonObject {
+/// What a rotation that is made replaces the keys of the account with.
+struct RotatedKeys<'a> {
+    pair: KeyPair<'a>,
+    /// Those of encryption version 2, for an account that has them.
+    signing: Option<SigningKeys<'a>>,
+    /// The ID of the new user key, if the rotation says it.
+    user_key_id: Option<&'a str>,
+}
+
+/// Returns the keys of the account, as the profile has them, with those of the rotation.
+fn with_rotated_keys(account_keys: &JsonObject, keys: &RotatedKeys<'_>) -> JsonObject {
     let pair = obj(account_keys, "publicKeyEncryptionKeyPair").cloned();
     let pair = with_fields(
         &pair.unwrap_or_default(),
         [
             (
                 "wrappedPrivateKey",
-                Value::from(key_pair.wrapped_private_key),
+                Value::from(keys.pair.wrapped_private_key),
             ),
-            ("publicKey", Value::from(key_pair.public_key)),
+            ("publicKey", Value::from(keys.pair.public_key)),
         ],
+    );
+    let Some(signing) = &keys.signing else {
+        return with_fields(
+            account_keys,
+            [("publicKeyEncryptionKeyPair", Value::Object(pair))],
+        );
+    };
+    let signed_public_key = Value::from(signing.signed_public_key);
+    let pair = with_fields(&pair, [("signedPublicKey", signed_public_key)]);
+    let signature = obj(account_keys, "signatureKeyPair").cloned();
+    let wrapped_signing_key = Value::from(signing.wrapped_signing_key);
+    let signature = with_fields(
+        &signature.unwrap_or_default(),
+        [("wrappedSigningKey", wrapped_signing_key)],
     );
     with_fields(
         account_keys,
-        [("publicKeyEncryptionKeyPair", Value::Object(pair))],
+        [
+            ("publicKeyEncryptionKeyPair", Value::Object(pair)),
+            ("signatureKeyPair", Value::Object(signature)),
+            ("securityState", signing.security_state.clone()),
+        ],
     )
 }
