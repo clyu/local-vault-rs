@@ -211,7 +211,7 @@ already has for reading that response reads a vault as well. The parts of it tha
 
 | Field | Content |
 |-------|---------|
-| `profile` | The account: `id`, `email`, `name`, `masterPasswordHint`, `securityStamp`, `creationDate`, the user key encrypted with the master key in `key`, and the encrypted private key in `privateKey` and `accountKeys`. |
+| `profile` | The account: `id`, `email`, `name`, `masterPasswordHint`, `securityStamp`, `creationDate`, the user key encrypted with the master key in `key`, and the encrypted private key in `privateKey` and `accountKeys`. Those of an account of encryption version 2 also have the public key signed, the key pair for signing and the security state of the account: `signedPublicKey` in `publicKeyEncryptionKeyPair`, `signatureKeyPair` with `wrappedSigningKey` and `verifyingKey`, and `securityState` with `securityState` and `securityVersion`. Of version 1, they are `null`. |
 | `userDecryption.masterPasswordUnlock` | How the vault is unlocked: the `salt` and the `kdf` parameters (`kdfType`, `iterations`, `memory`, `parallelism`) that the master key is derived with, and `masterKeyEncryptedUserKey`. |
 | `userDecryption.userKeyId` | The ID of the user key, once a client had it recorded (the Bitwarden SDK of the browser extension does). It is recorded once, and never replaced by the ID of another key. |
 | `folders` | The folders: `id`, encrypted `name`, `revisionDate`. |

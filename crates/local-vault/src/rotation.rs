@@ -102,17 +102,17 @@ impl<'a> MasterPassword<'a> {
     }
 }
 
-/// The key pair of the account that a rotation comes with (`accountKeys`): its public key, and its
-/// private key encrypted with the new user key.
-struct KeyPair<'a> {
-    wrapped_private_key: &'a str,
-    public_key: &'a str,
+/// The key pair of the account that a rotation or a registration comes with (`accountKeys`): its
+/// public key, and its private key encrypted with the user key.
+pub(crate) struct KeyPair<'a> {
+    pub(crate) wrapped_private_key: &'a str,
+    pub(crate) public_key: &'a str,
 }
 
 impl<'a> KeyPair<'a> {
-    /// Reads the key pair from the account keys of a rotation, or returns `None` if any of it is
+    /// Reads the key pair from the account keys of a request, or returns `None` if any of it is
     /// missing. A client sends it twice, in fields that the Bitwarden server reads in turn.
-    fn read(keys: &'a JsonObject) -> Option<Self> {
+    pub(crate) fn read(keys: &'a JsonObject) -> Option<Self> {
         let pair = obj(keys, "publicKeyEncryptionKeyPair");
         let field = |in_pair, alone| {
             let in_pair = pair.and_then(|pair| string(pair, in_pair));

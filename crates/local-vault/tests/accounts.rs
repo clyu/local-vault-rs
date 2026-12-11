@@ -88,6 +88,121 @@ fn an_account_is_registered_and_logs_in_with_its_master_password() {
     assert!(!vault.to_string().contains(PASSWORD_HASH));
 }
 
+/// The keys of encryption version 2, which the Bitwarden SDK registers every account with: the key
+/// pair of the account, with its public key signed, the key pair for signing and the security
+/// state of the account.
+fn keys_of_version_2() -> Value {
+    json!({
+        "userKeyEncryptedAccountPrivateKey": "7.privateKey",
+        "accountPublicKey": "publicKey",
+        "publicKeyEncryptionKeyPair": {
+            "wrappedPrivateKey": "7.privateKey",
+            "publicKey": "publicKey",
+            "signedPublicKey": "signedPublicKey",
+        },
+        "signatureKeyPair": {
+            "signatureAlgorithm": "mldsa44",
+            "wrappedSigningKey": "7.signingKey",
+            "verifyingKey": "verifyingKey",
+        },
+        "securityState": {"securityState": "securityState", "securityVersion": 2},
+    })
+}
+
+/// What the Bitwarden SDK sends to register an account, with the keys.
+fn registration_with_keys(keys: Value) -> Value {
+    let mut registration = registration(EMAIL, PASSWORD_HASH);
+    let fields = registration.as_object_mut().unwrap();
+    fields.remove("userAsymmetricKeys");
+    fields.insert("accountKeys".to_owned(), keys);
+    registration
+}
+
+#[test]
+fn an_account_is_registered_with_the_keys_of_encryption_version_2() {
+    let (client, _) = browser();
+    let registration = registration_with_keys(keys_of_version_2());
+
+    let registered = client.send_anonymous("POST", REGISTER, registration);
+
+    assert_eq!(registered.code, 200);
+    // As the Bitwarden server returns them, which a client tells the version of the keys by.
+    let keys = json!({
+        "publicKeyEncryptionKeyPair": {
+            "wrappedPrivateKey": "7.privateKey",
+            "publicKey": "publicKey",
+            "signedPublicKey": "signedPublicKey",
+        },
+        "signatureKeyPair": {"wrappedSigningKey": "7.signingKey", "verifyingKey": "verifyingKey"},
+        "securityState": {"securityState": "securityState", "securityVersion": 2},
+    });
+    let login = body(&client.log_in(EMAIL, PASSWORD_HASH));
+    assert_eq!(login["PrivateKey"], "7.privateKey");
+    assert_eq!(login["AccountKeys"], keys);
+    let token = login["access_token"].as_str().unwrap();
+    let profile = &body(&client.get("sync", token))["profile"];
+    assert_eq!(profile["privateKey"], "7.privateKey");
+    assert_eq!(profile["accountKeys"], keys);
+}
+
+#[test]
+fn an_account_is_registered_with_the_keys_of_encryption_version_1_from_the_sdk() {
+    let (client, _) = browser();
+    let mut keys = keys_of_version_2();
+    let fields = keys.as_object_mut().unwrap();
+    fields.remove("signatureKeyPair");
+    fields.remove("securityState");
+    keys["publicKeyEncryptionKeyPair"]["signedPublicKey"] = Value::Null;
+
+    let registered = client.send_anonymous("POST", REGISTER, registration_with_keys(keys));
+
+    assert_eq!(registered.code, 200);
+    let login = body(&client.log_in(EMAIL, PASSWORD_HASH));
+    let keys = json!({
+        "publicKeyEncryptionKeyPair": {
+            "wrappedPrivateKey": "7.privateKey",
+            "publicKey": "publicKey",
+            "signedPublicKey": null,
+        },
+        "signatureKeyPair": null,
+        "securityState": null,
+    });
+    assert_eq!(login["AccountKeys"], keys);
+}
+
+#[test]
+fn an_account_is_not_registered_with_only_part_of_the_keys_of_encryption_version_2() {
+    let (client, fs) = browser();
+    // The keys without the fields at the JSON pointers.
+    let without = |pointers: &[&str]| {
+        let mut keys = keys_of_version_2();
+        for pointer in pointers {
+            let (parent, name) = pointer.rsplit_once('/').unwrap();
+            let parent = keys.pointer_mut(parent).unwrap().as_object_mut().unwrap();
+            parent.remove(name);
+        }
+        registration_with_keys(keys)
+    };
+    let cases = [
+        without(&["/signatureKeyPair"]),
+        without(&["/securityState"]),
+        without(&["/signatureKeyPair/verifyingKey"]),
+        without(&["/securityState/securityVersion"]),
+        without(&[
+            "/publicKeyEncryptionKeyPair",
+            "/userKeyEncryptedAccountPrivateKey",
+        ]),
+    ];
+
+    for refused in cases {
+        let response = client.send_anonymous("POST", REGISTER, refused);
+
+        assert_eq!(response.code, 400);
+        assert_eq!(message(&response), "The registration is not complete.");
+    }
+    assert!(fs.paths().is_empty());
+}
+
 #[test]
 fn an_email_that_has_an_account_is_not_registered_again() {
     let (client, fs) = browser();

@@ -16,6 +16,7 @@ use crate::json::{
 };
 use crate::kdf::{KDF_TYPE_PBKDF2, kdf_error};
 use crate::platform::Platform;
+use crate::rotation::KeyPair;
 use crate::server::{LocalServer, Outcome};
 use crate::store::{LOCAL_VAULT_FORMAT, LOCAL_VAULT_VERSION, ReadVault};
 use crate::token::{
@@ -36,8 +37,10 @@ const PASSWORD_ONLY_MESSAGE: &str =
 /// What a registration has to come with.
 struct Registration<'a> {
     email: String,
-    public_key: &'a str,
+    /// The private key of the account, encrypted with the user key.
     private_key: &'a str,
+    /// The keys of the account, in the form that the profile has them in.
+    account_keys: Value,
     password_hash: &'a str,
     unlock: JsonObject,
 }
@@ -47,16 +50,72 @@ impl<'a> Registration<'a> {
     /// missing.
     fn read(body: &'a JsonObject) -> Option<Self> {
         let email = normalize_email(string(body, "email")?);
-        let keys = obj(body, "userAsymmetricKeys")?;
+        let (private_key, account_keys) = match obj(body, "accountKeys") {
+            Some(keys) => read_account_keys(keys)?,
+            None => read_asymmetric_keys(obj(body, "userAsymmetricKeys")?)?,
+        };
         let authentication = obj(body, "MasterPasswordAuthentication")?;
         Some(Self {
             email: Some(email).filter(|email| !email.is_empty())?,
-            public_key: string(keys, "publicKey")?,
-            private_key: string(keys, "encryptedPrivateKey")?,
+            private_key,
+            account_keys,
             password_hash: string(authentication, "MasterPasswordAuthenticationHash")?,
             unlock: to_master_password_unlock(obj(body, "MasterPasswordUnlock")?)?,
         })
     }
+}
+
+/// Reads the keys of encryption version 1 that a client sends by themselves
+/// (`userAsymmetricKeys`): the public key of the account, and its private key encrypted with the
+/// user key. Returns the private key, and the keys in the form that the profile has them in.
+fn read_asymmetric_keys(keys: &JsonObject) -> Option<(&str, Value)> {
+    let private_key = string(keys, "encryptedPrivateKey")?;
+    let account_keys = json!({
+        "publicKeyEncryptionKeyPair": {
+            "wrappedPrivateKey": private_key,
+            "publicKey": string(keys, "publicKey")?,
+            "signedPublicKey": null,
+        },
+        "signatureKeyPair": null,
+        "securityState": null,
+    });
+    Some((private_key, account_keys))
+}
+
+/// Reads the keys that the Bitwarden SDK sends (`accountKeys`): the key pair of the account, and
+/// for encryption version 2, which the SDK registers every account with, the public key signed,
+/// the key pair for signing and the security state of the account, which come together. Returns
+/// the private key, and the keys in the form that the profile has them in, as the Bitwarden server
+/// returns them.
+fn read_account_keys(keys: &JsonObject) -> Option<(&str, Value)> {
+    let pair = KeyPair::read(keys)?;
+    let signed_public_key =
+        obj(keys, "publicKeyEncryptionKeyPair").and_then(|pair| string(pair, "signedPublicKey"));
+    let (signature_key_pair, security_state) =
+        match (obj(keys, "signatureKeyPair"), obj(keys, "securityState")) {
+            (None, None) => (Value::Null, Value::Null),
+            (Some(signature), Some(security)) => (
+                json!({
+                    "wrappedSigningKey": string(signature, "wrappedSigningKey")?,
+                    "verifyingKey": string(signature, "verifyingKey")?,
+                }),
+                json!({
+                    "securityState": string(security, "securityState")?,
+                    "securityVersion": int(security, "securityVersion")?,
+                }),
+            ),
+            _ => return None,
+        };
+    let account_keys = json!({
+        "publicKeyEncryptionKeyPair": {
+            "wrappedPrivateKey": pair.wrapped_private_key,
+            "publicKey": pair.public_key,
+            "signedPublicKey": signed_public_key,
+        },
+        "signatureKeyPair": signature_key_pair,
+        "securityState": security_state,
+    });
+    Some((pair.wrapped_private_key, account_keys))
 }
 
 impl<F: FileSystem, P: Platform> LocalServer<F, P> {
@@ -76,9 +135,9 @@ impl<F: FileSystem, P: Platform> LocalServer<F, P> {
         Ok(ok_response(&Value::String(token)))
     }
 
-    /// Creates the vault of a new account from the keys that the client generated for it. One
-    /// whose master key may not be derived with the settings that it comes with is not created
-    /// (see [`kdf_error`]).
+    /// Creates the vault of a new account from the keys that the client generated for it, of
+    /// encryption version 1 or 2. One whose master key may not be derived with the settings that
+    /// it comes with is not created (see [`kdf_error`]).
     pub(crate) async fn register_finish(&self, request: &LocalRequest) -> Outcome {
         let body = request.json_body()?;
         let Some(registration) = Registration::read(&body) else {
@@ -97,16 +156,6 @@ impl<F: FileSystem, P: Platform> LocalServer<F, P> {
         let name = token.and_then(|token| registered_name(token, email));
         let unlock = &registration.unlock;
         let user_key = unlock.get("masterKeyEncryptedUserKey").cloned();
-        let private_key = registration.private_key;
-        let account_keys = json!({
-            "publicKeyEncryptionKeyPair": {
-                "wrappedPrivateKey": private_key,
-                "publicKey": registration.public_key,
-                "signedPublicKey": null,
-            },
-            "signatureKeyPair": null,
-            "securityState": null,
-        });
         let profile = json!({
             "id": user_id,
             "name": name,
@@ -118,8 +167,8 @@ impl<F: FileSystem, P: Platform> LocalServer<F, P> {
             "culture": "en-US",
             "twoFactorEnabled": false,
             "key": user_key,
-            "privateKey": private_key,
-            "accountKeys": account_keys,
+            "privateKey": registration.private_key,
+            "accountKeys": registration.account_keys,
             "securityStamp": self.new_id(),
             "forcePasswordReset": false,
             "usesKeyConnector": false,
