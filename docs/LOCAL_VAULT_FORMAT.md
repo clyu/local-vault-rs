@@ -580,18 +580,19 @@ brings back the items whose deletions are forgotten once they are left out.
 Changing the master password does not change the user key, which every copy of the vault folder
 from before the change still has encrypted with the master key of the old master password. Whoever
 knows that password, and has such a copy, can decrypt the vault, what is added to it later
-included. Rotating the user key replaces it with a new one, along with the master password: the
-client makes the key, and encrypts with it again everything that the key before encrypted, which
-is the private key of the account, every item and every folder. Whoever knows an earlier master
-password can still decrypt what the vault held before, but nothing that is written with the new
-key.
+included. Rotating the user key replaces it with a new one, along with the master password or
+with the same one: the client makes the key, and encrypts with it again everything that the key
+before encrypted, which is the private key of the account, every item and every folder. Whoever
+knows an earlier master password, or has the user key from before, can still decrypt what the
+vault held before, but nothing that is written with the new key.
 
 A client that rotates the user key makes one change of the vault (see
 [Changing a vault](#changing-a-vault)), which has:
 
 - A new version of the record of the master password: the new user key encrypted with the master
-  key of the new master password in `profile.key` and `userDecryption.masterPasswordUnlock`, the
-  verifier of the new master password, its hint, a new `securityStamp`, and the rotation in
+  key of the master password in `profile.key` and `userDecryption.masterPasswordUnlock`, the
+  verifier of the new master password and its hint, or the verifier and the hint that the account
+  has if it keeps its master password, a new `securityStamp`, and the rotation in
   `account.userKeyRotation`: when and by which device the key was made, as
   `{"at": 1791720000000, "by": "<device id>"}`. `at` is the current time, or one millisecond after
   the `at` of the `userKeyRotation` that the vault had, whichever is later. The salt and the KDF

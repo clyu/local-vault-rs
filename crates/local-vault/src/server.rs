@@ -181,6 +181,7 @@ enum AccountRoute<'a> {
     UpdateKdf,
     RecordUserKeyId,
     RotateUserAccountKeys,
+    RotateUserKeys,
     DeleteAccount,
     LocalVaultDevices,
     RetireLocalVaultDevice(&'a str),
@@ -235,6 +236,7 @@ impl AccountRoute<'_> {
             | R::UpdateKdf
             | R::RecordUserKeyId
             | R::RotateUserAccountKeys
+            | R::RotateUserKeys
             | R::DeleteAccount
             | R::RetireLocalVaultDevice(_)
             | R::Constant(_)
@@ -468,6 +470,7 @@ impl<F: FileSystem, P: Platform> LocalServer<F, P> {
             R::RotateUserAccountKeys => {
                 self.rotate_user_account_keys(user_id, vault, request).await
             }
+            R::RotateUserKeys => self.rotate_user_keys(user_id, vault, request).await,
             R::DeleteAccount => self.delete_account(user_id, vault, request).await,
             R::LocalVaultDevices => self.local_vault_devices(user_id).await,
             R::RetireLocalVaultDevice(device_id) => {
@@ -662,6 +665,7 @@ fn account_route<'a>(method: &str, path: &[&'a str]) -> Option<AccountRoute<'a>>
         ("POST", ["accounts", "key-management", "rotate-user-account-keys"]) => {
             R::RotateUserAccountKeys
         }
+        ("POST", ["accounts", "key-management", "rotate-user-keys"]) => R::RotateUserKeys,
         ("DELETE", ["accounts"]) => R::DeleteAccount,
         ("GET", ["local-vault", "devices"]) => R::LocalVaultDevices,
         ("POST", ["local-vault", "devices", device_id, "retire"]) => {

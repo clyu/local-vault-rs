@@ -1,13 +1,18 @@
 //! Rotating the user key of an account: the client makes a new user key, encrypts with it again
-//! everything that the one before encrypted, and the vault takes it all in place of what it had
-//! (`POST accounts/key-management/rotate-user-account-keys`). This is what locks out whoever knows
-//! an earlier master password: the user key encrypted with the master key of that password, which
-//! the files of the vault folder and their copies can still hold, unlocks the key before, which
-//! nothing new is encrypted with.
+//! everything that the one before encrypted, and the vault takes it all in place of what it had.
+//! This is what locks out whoever knows an earlier master password: the user key encrypted with
+//! the master key of that password, which the files of the vault folder and their copies can still
+//! hold, unlocks the key before, which nothing new is encrypted with. It is also what locks out
+//! whoever has the user key itself, such as from a device that was unlocked.
 //!
-//! The rotation comes with the master password of the account, which is changed along with it,
-//! the private key of the account encrypted with the new key, and every item and folder of the
-//! vault encrypted with it. It is refused unless it has each of them, as one that it leaves out
+//! The rotation comes with the new key encrypted with the master key of a master password: a new
+//! one, which the master password is changed to along with the key, after the current one is
+//! checked (`POST accounts/key-management/rotate-user-account-keys`), or the one that the account
+//! has, which stays (`POST accounts/key-management/rotate-user-keys`, which the Bitwarden SDK
+//! makes). The latter comes with nothing that tells the master password, as it does to the
+//! Bitwarden server, which takes it with the token: the client checks the master password before
+//! it makes the rotation. The rotation comes with the private key of the account encrypted with
+//! the new key as well, and every item and folder of the vault encrypted with it. It is refused unless it has each of them, as one that it leaves out
 //! would stay encrypted with a key that the vault no longer has, and so is one that leaves out the
 //! key of an attachment. The key pair of the account stays the same, which a vault that has no
 //! public key of the account cannot tell, as does how the master key is derived. The account gets
@@ -45,7 +50,7 @@ use serde_json::{Value, json};
 
 use crate::account::{
     KEY_PASSWORD_VERIFIER, KEY_USER_KEY_ROTATION, is_password_hash, master_password_unlock,
-    profile, recorded_user_key_id, user_key_rotation,
+    profile, recorded_user_key_id, to_master_password_unlock, user_key_rotation,
 };
 use crate::fs::FileSystem;
 use crate::http::{
@@ -78,23 +83,31 @@ const NOT_CURRENT_USER_KEY_MESSAGE: &str =
     "The user key being rotated is not the current user key. Sync and try again.";
 const OTHER_UNLOCKED_KEY_MESSAGE: &str = "The master password has to unlock the new user key.";
 
+/// How a rotation that keeps the master password says that the account is unlocked with one
+/// (`UnlockMethod`).
+const UNLOCK_METHOD_MASTER_PASSWORD: i64 = 1;
+
 /// The master password that a rotation comes with (`masterPasswordUnlockData`).
 struct MasterPassword<'a> {
     /// The salt and the settings that the master key is derived with, and the new user key
     /// encrypted with that master key, in the form that the vault has them in.
     unlock: JsonObject,
-    /// The new user key encrypted with the master key.
-    user_key: &'a str,
+    /// What the new master password is recognized by, and its hint, or `None` for the master
+    /// password that the account has, which stays.
+    new: Option<NewPassword<'a>>,
+}
+
+/// What a rotation tells of the master password that it changes the master password to.
+struct NewPassword<'a> {
     /// What the master password is recognized by.
     authentication_hash: &'a str,
     hint: Option<&'a str>,
 }
 
 impl<'a> MasterPassword<'a> {
-    /// Reads the master password from the unlock data of a rotation, or returns `None` if any of
-    /// it is missing.
-    fn read(data: &'a JsonObject) -> Option<Self> {
-        let user_key = string(data, "masterKeyEncryptedUserKey")?;
+    /// Reads the new master password from the unlock data of a rotation that changes it, or
+    /// returns `None` if any of it is missing.
+    fn read_new(data: &'a JsonObject) -> Option<Self> {
         let unlock = json!({
             "salt": string(data, "email")?,
             "kdf": {
@@ -103,13 +116,24 @@ impl<'a> MasterPassword<'a> {
                 "memory": int_or_null(Some(data), "kdfMemory"),
                 "parallelism": int_or_null(Some(data), "kdfParallelism"),
             },
-            "masterKeyEncryptedUserKey": user_key,
+            "masterKeyEncryptedUserKey": string(data, "masterKeyEncryptedUserKey")?,
         });
-        Some(Self {
-            unlock: into_object(unlock),
-            user_key,
+        let new = NewPassword {
             authentication_hash: string(data, "masterKeyAuthenticationHash")?,
             hint: string(data, "masterPasswordHint"),
+        };
+        Some(Self {
+            unlock: into_object(unlock),
+            new: Some(new),
+        })
+    }
+
+    /// Reads the master password that the account has from the unlock data of a rotation that
+    /// keeps it, or returns `None` if any of it is missing.
+    fn read_kept(data: &JsonObject) -> Option<Self> {
+        Some(Self {
+            unlock: to_master_password_unlock(data)?,
+            new: None,
         })
     }
 
@@ -209,15 +233,11 @@ struct UserKeyIds<'a> {
 
 impl<'a> UserKeyIds<'a> {
     /// Reads them from a rotation and the data that its master password unlocks with.
-    fn read(body: &'a JsonObject, unlock_data: Option<&'a JsonObject>) -> Self {
-        let id = |object: Option<&'a JsonObject>, key| {
-            object
-                .and_then(|object| string(object, key))
-                .filter(|id| !is_blank(id))
-        };
+    fn read(body: &'a JsonObject, unlock_data: &'a JsonObject) -> Self {
+        let id = |object: &'a JsonObject, key| string(object, key).filter(|id| !is_blank(id));
         Self {
-            before: id(Some(body), "oldUserKeyId"),
-            new: id(Some(body), "newUserKeyId"),
+            before: id(body, "oldUserKeyId"),
+            new: id(body, "newUserKeyId"),
             unlocked: id(unlock_data, "containedKeyId"),
         }
     }
@@ -239,10 +259,56 @@ impl<'a> UserKeyIds<'a> {
     }
 }
 
+/// What a rotation comes with, whichever request it is made with.
+struct Rotation<'a> {
+    master_password: MasterPassword<'a>,
+    /// The keys of the account, encrypted with the new user key.
+    keys: &'a JsonObject,
+    key_pair: KeyPair<'a>,
+    /// Every item and folder of the vault, encrypted with the new user key (`accountData`).
+    data: &'a JsonObject,
+    user_key_ids: UserKeyIds<'a>,
+}
+
+impl<'a> Rotation<'a> {
+    /// Reads a rotation that changes the master password, or returns `None` if any of it is
+    /// missing.
+    fn with_new_password(body: &'a JsonObject) -> Option<Self> {
+        let unlock_data = obj(obj(body, "accountUnlockData")?, "masterPasswordUnlockData")?;
+        let keys = obj(body, "accountKeys")?;
+        Some(Self {
+            master_password: MasterPassword::read_new(unlock_data)?,
+            keys,
+            key_pair: KeyPair::read(keys)?,
+            data: obj(body, "accountData")?,
+            user_key_ids: UserKeyIds::read(body, unlock_data),
+        })
+    }
+
+    /// Reads a rotation that keeps the master password, or returns `None` if any of it is
+    /// missing, or it is one of an account that is unlocked otherwise than with a master
+    /// password, which no account of a local vault is.
+    fn with_same_password(body: &'a JsonObject) -> Option<Self> {
+        let method = obj(body, "unlockMethodData")?;
+        if int(method, "unlockMethod")? != UNLOCK_METHOD_MASTER_PASSWORD {
+            return None;
+        }
+        let unlock_data = obj(method, "masterPasswordUnlockData")?;
+        let keys = obj(body, "wrappedAccountCryptographicState")?;
+        Some(Self {
+            master_password: MasterPassword::read_kept(unlock_data)?,
+            keys,
+            key_pair: KeyPair::read(keys)?,
+            data: obj(body, "accountData")?,
+            user_key_ids: UserKeyIds::read(body, unlock_data),
+        })
+    }
+}
+
 impl<F: FileSystem, P: Platform> LocalServer<F, P> {
     /// Replaces the user key of the account with the one that the client made, along with what the
-    /// client encrypted again with it, and the master password that unlocks it (see the
-    /// documentation of this module). Every item and folder of the vault gets a new revision date.
+    /// client encrypted again with it, and the master password with the new one that unlocks it,
+    /// once the current one is checked (see the documentation of this module).
     pub(crate) async fn rotate_user_account_keys(
         &self,
         user_id: &str,
@@ -253,44 +319,59 @@ impl<F: FileSystem, P: Platform> LocalServer<F, P> {
         if !is_password_hash(vault, string(&body, "oldMasterKeyAuthenticationHash")) {
             return Ok(bad_request(INVALID_PASSWORD_MESSAGE));
         }
-        let unlock_data = obj(&body, "accountUnlockData");
-        let unlock_data = unlock_data.and_then(|data| obj(data, "masterPasswordUnlockData"));
-        let master_password = unlock_data.and_then(MasterPassword::read);
-        let keys = obj(&body, "accountKeys");
-        let key_pair = keys.and_then(KeyPair::read);
-        let (Some(master_password), Some(keys), Some(key_pair), Some(data)) =
-            (master_password, keys, key_pair, obj(&body, "accountData"))
-        else {
+        let Some(rotation) = Rotation::with_new_password(&body) else {
             return Ok(invalid_request_response());
         };
+        self.rotate(user_id, vault, rotation).await
+    }
+
+    /// Replaces the user key of the account with the one that the client made, along with what the
+    /// client encrypted again with it, keeping the master password, which unlocks the new key
+    /// (see the documentation of this module).
+    pub(crate) async fn rotate_user_keys(
+        &self,
+        user_id: &str,
+        vault: &ReadVault,
+        request: &LocalRequest,
+    ) -> Outcome {
+        let body = request.json_body()?;
+        let Some(rotation) = Rotation::with_same_password(&body) else {
+            return Ok(invalid_request_response());
+        };
+        self.rotate(user_id, vault, rotation).await
+    }
+
+    /// Makes the rotation, or refuses it (see the documentation of this module). Every item and
+    /// folder of the vault gets a new revision date.
+    async fn rotate(&self, user_id: &str, vault: &ReadVault, rotation: Rotation<'_>) -> Outcome {
+        let master_password = rotation.master_password;
         let unlock = master_password_unlock(vault);
         if !unlock.is_some_and(|unlock| master_password.is_derived_as(unlock)) {
             return Ok(bad_request(UNLOCK_CHANGED_MESSAGE));
         }
-        let user_key_ids = UserKeyIds::read(&body, unlock_data);
-        if let Some(refusal) = user_key_ids.refusal(vault) {
+        if let Some(refusal) = rotation.user_key_ids.refusal(vault) {
             return Ok(refusal);
         }
         // The key pair stays the same, which is told by the public key that the vault has.
         let Some(public_key) = public_key_of(vault) else {
             return Ok(bad_request(NO_KEY_PAIR_MESSAGE));
         };
-        if public_key != key_pair.public_key {
+        if public_key != rotation.key_pair.public_key {
             return Ok(bad_request(KEY_PAIR_CHANGED_MESSAGE));
         }
         let account_keys = obj(&profile(vault), "accountKeys").cloned();
-        let signing_keys = match SigningKeys::of_rotation(account_keys.as_ref(), keys) {
+        let signing_keys = match SigningKeys::of_rotation(account_keys.as_ref(), rotation.keys) {
             Ok(signing_keys) => signing_keys,
             Err(refusal) => return Ok(refusal),
         };
-        let updated = match with_rotated_items(vault, data, user_id, &self.now()) {
+        let updated = match with_rotated_items(vault, rotation.data, user_id, &self.now()) {
             Ok(updated) => updated,
             Err(refusal) => return Ok(refusal),
         };
         let keys = RotatedKeys {
-            pair: key_pair,
+            pair: rotation.key_pair,
             signing: signing_keys,
-            user_key_id: user_key_ids.new,
+            user_key_id: rotation.user_key_ids.new,
         };
         let updated = self.with_new_user_key(&updated, master_password, &keys);
         self.save(user_id, vault, &updated).await?;
@@ -298,9 +379,10 @@ impl<F: FileSystem, P: Platform> LocalServer<F, P> {
     }
 
     /// Returns the vault with the new user key: the master password that unlocks it, the keys
-    /// encrypted with it, and the rotation that made it, which this device makes now. The account
-    /// gets a new security stamp, and the ID of the new key in place of that of the key before, or
-    /// none if the rotation does not say it.
+    /// encrypted with it, and the rotation that made it, which this device makes now. A new master
+    /// password comes with its verifier and its hint, in place of those of the one before. The
+    /// account gets a new security stamp, and the ID of the new key in place of that of the key
+    /// before, or none if the rotation does not say it.
     fn with_new_user_key(
         &self,
         vault: &JsonObject,
@@ -310,23 +392,32 @@ impl<F: FileSystem, P: Platform> LocalServer<F, P> {
         let now_millis = self.platform.now_millis();
         let previous = user_key_rotation(vault);
         let rotation = KeyRotation::next(previous.as_ref(), now_millis, self.store.device_id());
-        let verifier = create_verifier(&self.platform, master_password.authentication_hash);
         let account = obj(vault, KEY_ACCOUNT).cloned().unwrap_or_default();
-        let account = with_fields(
-            &account,
-            [
-                (KEY_PASSWORD_VERIFIER, verifier),
-                (KEY_USER_KEY_ROTATION, rotation.to_json()),
-            ],
-        );
+        let account = with_fields(&account, [(KEY_USER_KEY_ROTATION, rotation.to_json())]);
         let profile = profile(vault);
+        let (account, profile) = match &master_password.new {
+            Some(new) => (
+                with_fields(
+                    &account,
+                    [(
+                        KEY_PASSWORD_VERIFIER,
+                        create_verifier(&self.platform, new.authentication_hash),
+                    )],
+                ),
+                with_fields(&profile, [("masterPasswordHint", string_or_null(new.hint))]),
+            ),
+            None => (account, profile),
+        };
         // The profile has them, as the rotation is refused for a vault without its public key.
         let account_keys = obj(&profile, "accountKeys").cloned().unwrap_or_default();
+        let user_key = master_password
+            .unlock
+            .get("masterKeyEncryptedUserKey")
+            .cloned();
         let profile = with_fields(
             &profile,
             [
-                ("key", Value::from(master_password.user_key)),
-                ("masterPasswordHint", string_or_null(master_password.hint)),
+                ("key", user_key.unwrap_or_default()),
                 ("securityStamp", Value::String(self.new_id())),
                 ("privateKey", Value::from(keys.pair.wrapped_private_key)),
                 (

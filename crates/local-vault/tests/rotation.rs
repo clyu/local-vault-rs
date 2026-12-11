@@ -527,6 +527,131 @@ fn a_rotation_that_would_give_an_account_the_keys_of_encryption_version_2_is_ref
     assert_eq!(client.log_in(EMAIL, PASSWORD_HASH).code, 200);
 }
 
+const KEEPING_PATH: &str = "accounts/key-management/rotate-user-keys";
+
+/// What the Bitwarden SDK sends to rotate the user key of an account of encryption version 2 and
+/// keep its master password: what [`rotation_of_version_2`] has, in the form of that request,
+/// without a new master password.
+fn rotation_keeping_the_password(vault: &Value, label: &str) -> Value {
+    let rotation = rotation_of_version_2(vault, label);
+    let keys = &rotation["accountKeys"];
+    let unlock = &rotation["accountUnlockData"]["masterPasswordUnlockData"];
+    json!({
+        "wrappedAccountCryptographicState": {
+            "publicKeyEncryptionKeyPair": keys["publicKeyEncryptionKeyPair"],
+            "signatureKeyPair": keys["signatureKeyPair"],
+            "securityState": keys["securityState"],
+        },
+        "unlockData": {
+            "emergencyAccessUnlockData": [],
+            "organizationAccountRecoveryUnlockData": [],
+            "passkeyUnlockData": [],
+            "deviceKeyUnlockData": [],
+        },
+        "accountData": rotation["accountData"],
+        "unlockMethodData": {
+            "unlockMethod": 1,
+            "masterPasswordUnlockData": {
+                "kdf": {"kdfType": 0, "iterations": 600000},
+                "masterKeyWrappedUserKey": unlock["masterKeyEncryptedUserKey"],
+                "salt": EMAIL,
+                "containedKeyId": unlock["containedKeyId"],
+            },
+        },
+        "oldUserKeyId": rotation["oldUserKeyId"],
+        "newUserKeyId": rotation["newUserKeyId"],
+    })
+}
+
+#[test]
+fn a_rotation_that_keeps_the_master_password_replaces_what_the_user_key_encrypts() {
+    let (client, fs) = Client::in_memory(ClientKind::Browser);
+    let (token, user_id) = account_of_version_2(&client, &fs);
+    let before = sync(&client, &token);
+    client.platform.set_now(NOON + MINUTE);
+
+    let rotation = rotation_keeping_the_password(&before, "rotated");
+    let rotated = client.send("POST", KEEPING_PATH, &token, rotation);
+
+    assert_eq!(rotated.code, 200, "{:?}", rotated.json());
+    // The master password stays, and unlocks the new key.
+    assert_eq!(client.log_in(EMAIL, NEW_HASH).code, 400);
+    let login = body(&client.log_in(EMAIL, PASSWORD_HASH));
+    assert_eq!(login["Key"], "2.rotatedUserKey");
+    assert_eq!(login["PrivateKey"], "7.rotatedPrivateKey");
+    let new_token = login["access_token"].as_str().unwrap();
+    let after = sync(&client, new_token);
+    let profile = &after["profile"];
+    assert_eq!(profile["key"], "2.rotatedUserKey");
+    assert_eq!(
+        profile["accountKeys"]["signatureKeyPair"]["wrappedSigningKey"],
+        "7.rotatedSigningKey"
+    );
+    assert_eq!(
+        profile["masterPasswordHint"],
+        before["profile"]["masterPasswordHint"]
+    );
+    assert_ne!(profile["securityStamp"], before["profile"]["securityStamp"]);
+    let unlock = &after["userDecryption"]["masterPasswordUnlock"];
+    assert_eq!(unlock["masterKeyEncryptedUserKey"], "2.rotatedUserKey");
+    assert_eq!(
+        unlock["kdf"],
+        before["userDecryption"]["masterPasswordUnlock"]["kdf"]
+    );
+    assert_eq!(after["userDecryption"]["userKeyId"], "rotated-key-id");
+    assert_eq!(after["ciphers"][0]["name"], "2.rotated");
+    assert_eq!(after["folders"][0]["name"], "2.rotatedFolder");
+    let file = vault_file(&fs, &user_id);
+    assert_eq!(after, file["sync"]);
+    let rotation = json!({"at": NOON + MINUTE, "by": DEVICE});
+    assert_eq!(file["account"]["userKeyRotation"], rotation);
+    // A client that still has the key before is logged out.
+    assert_eq!(client.get("sync", &token).code, 401);
+}
+
+fn kept_unlock(rotation: &mut Value) -> &mut Value {
+    &mut rotation["unlockMethodData"]["masterPasswordUnlockData"]
+}
+
+fn kept_keys(rotation: &mut Value) -> &mut Value {
+    &mut rotation["wrappedAccountCryptographicState"]
+}
+
+#[test]
+fn a_rotation_that_keeps_the_master_password_is_refused_as_one_that_changes_it() {
+    let (client, fs) = Client::in_memory(ClientKind::Browser);
+    let (token, user_id) = account_of_version_2(&client, &fs);
+    let vault = sync(&client, &token);
+    let full = rotation_keeping_the_password(&vault, "rotated");
+    let changed = |change: &dyn Fn(&mut Value)| {
+        let mut rotation = full.clone();
+        change(&mut rotation);
+        rotation
+    };
+    let cases = [
+        changed(&|r| kept_unlock(r)["kdf"]["iterations"] = json!(700000)),
+        changed(&|r| kept_unlock(r)["salt"] = json!("other@example.com")),
+        changed(&|r| kept_unlock(r)["containedKeyId"] = json!("other-key-id")),
+        changed(&|r| r["oldUserKeyId"] = json!("other-key-id")),
+        changed(&|r| kept_keys(r)["publicKeyEncryptionKeyPair"]["publicKey"] = json!("other")),
+        changed(&|r| kept_keys(r)["signatureKeyPair"]["verifyingKey"] = json!("other")),
+        changed(&|r| kept_keys(r)["signatureKeyPair"] = Value::Null),
+        changed(&|r| r["accountData"]["ciphers"] = json!([])),
+        // An account that is unlocked with a key from a trusted device or from Key Connector.
+        changed(&|r| r["unlockMethodData"] = json!({"unlockMethod": 0})),
+        changed(&|r| r["unlockMethodData"]["unlockMethod"] = json!(2)),
+    ];
+    let file = vault_file(&fs, &user_id);
+
+    for refused in cases {
+        let response = client.send("POST", KEEPING_PATH, &token, refused);
+
+        assert_eq!(response.code, 400, "{:?}", response.json());
+    }
+    assert_eq!(vault_file(&fs, &user_id), file);
+    assert_eq!(client.log_in(EMAIL, PASSWORD_HASH).code, 200);
+}
+
 /// Two devices, each with its own copy of the vault folder, with an account that was registered
 /// on the first one and an item in it, whose files have come to the other one. Returns the
 /// clients and their copies, the token of the account and its ID.
