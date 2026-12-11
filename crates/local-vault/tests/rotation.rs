@@ -331,6 +331,28 @@ fn a_rotation_of_a_vault_without_the_public_key_of_the_account_is_refused() {
     );
 }
 
+#[test]
+fn a_rotation_of_an_account_that_has_keys_for_signing_is_refused() {
+    let (client, fs) = Client::in_memory(ClientKind::Browser);
+    let (token, user_id) = client.register_and_log_in();
+    let vault = sync(&client, &token);
+    let mut file = vault_file(&fs, &user_id);
+    let keys = &mut file["sync"]["profile"]["accountKeys"];
+    keys["signatureKeyPair"] = json!({"wrappedSigningKey": "7.x", "verifyingKey": "x"});
+    keys["securityState"] = json!({"securityState": "x", "securityVersion": 2});
+    replace_vault_file(&fs, &user_id, &file);
+
+    let response = rotate(&client, &token, rotation(&vault, &user_id, "rotated"));
+
+    // The rotation does not encrypt the key for signing again, which the new key would not unlock.
+    assert_eq!(response.code, 400);
+    let refused = "A local vault does not rotate the keys of encryption version 2, which come with \
+                   signing keys.";
+    assert_eq!(message(&response), refused);
+    assert_eq!(vault_file(&fs, &user_id), file);
+    assert_eq!(client.log_in(EMAIL, PASSWORD_HASH).code, 200);
+}
+
 /// Two devices, each with its own copy of the vault folder, with an account that was registered
 /// on the first one and an item in it, whose files have come to the other one. Returns the
 /// clients and their copies, the token of the account and its ID.

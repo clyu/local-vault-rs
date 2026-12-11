@@ -25,10 +25,10 @@
 //! were issued before it are refused, so that the client, which still has the key before, does
 //! not write with it: it logs the account out, to be logged in to with the new master password.
 //!
-//! The new key is one of encryption version 1 (AES-CBC with HMAC), as the one before. The clients
-//! that share a vault folder keep accounts at that version, and a rotation that comes with keys of
-//! version 2, a key pair for signing and the security state of the account, which the vault does
-//! not keep, is refused.
+//! The new key is one of encryption version 1 (AES-CBC with HMAC), as the one before. A rotation
+//! that comes with keys of version 2, a key pair for signing and the security state of the account,
+//! is refused, and so is a rotation of an account that has them: the key for signing is encrypted
+//! with the user key as well, and the rotation would leave it encrypted with the key before.
 
 use serde_json::{Value, json};
 
@@ -39,7 +39,7 @@ use crate::account::{
 use crate::fs::FileSystem;
 use crate::http::{LocalRequest, bad_request, invalid_request_response, ok_empty_response};
 use crate::json::{
-    JsonObject, int, int_or_null, into_object, obj, string, string_or_null, with_fields,
+    JsonObject, element, int, int_or_null, into_object, obj, string, string_or_null, with_fields,
     without_fields,
 };
 use crate::kdf::is_same_kdf;
@@ -56,7 +56,7 @@ const UNLOCK_CHANGED_MESSAGE: &str =
 const KEY_PAIR_CHANGED_MESSAGE: &str = "The key pair of the account has to stay the same.";
 const NO_KEY_PAIR_MESSAGE: &str = "The vault has no key pair of the account to keep.";
 const SIGNING_KEYS_MESSAGE: &str =
-    "A local vault does not take the keys of encryption version 2, which come with signing keys.";
+    "A local vault does not rotate the keys of encryption version 2, which come with signing keys.";
 
 /// The master password that a rotation comes with (`masterPasswordUnlockData`).
 struct MasterPassword<'a> {
@@ -153,10 +153,8 @@ impl<F: FileSystem, P: Platform> LocalServer<F, P> {
         if !unlock.is_some_and(|unlock| master_password.is_derived_as(unlock)) {
             return Ok(bad_request(UNLOCK_CHANGED_MESSAGE));
         }
-        let has_signing_keys = ["signatureKeyPair", "securityState"]
-            .iter()
-            .any(|key| keys.get(*key).is_some_and(|value| !value.is_null()));
-        if has_signing_keys {
+        let account_keys = obj(&profile(vault), "accountKeys").cloned();
+        if has_signing_keys(keys) || account_keys.as_ref().is_some_and(has_signing_keys) {
             return Ok(bad_request(SIGNING_KEYS_MESSAGE));
         }
         // The key pair stays the same, which is told by the public key that the vault has.
@@ -237,6 +235,14 @@ impl<F: FileSystem, P: Platform> LocalServer<F, P> {
             ],
         )
     }
+}
+
+/// Returns `true` if the keys of an account have those of encryption version 2: a key pair for
+/// signing, or the security state of the account.
+fn has_signing_keys(keys: &JsonObject) -> bool {
+    ["signatureKeyPair", "securityState"]
+        .iter()
+        .any(|key| element(keys, key).is_some_and(|value| !value.is_null()))
 }
 
 /// The public key of the account, if the vault has one.

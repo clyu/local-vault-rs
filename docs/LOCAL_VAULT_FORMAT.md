@@ -601,7 +601,9 @@ A client that rotates the user key makes one change of the vault (see
   `profile.privateKey` and in `profile.accountKeys.publicKeyEncryptionKeyPair.wrappedPrivateKey`,
   without `userDecryption.userKeyId`, which is the ID of the key before. The key pair stays the
   same, as `profile.accountKeys.publicKeyEncryptionKeyPair.publicKey` says, without which the
-  rotation is not made.
+  rotation is not made. Nor is it made for an account that has the keys of encryption version 2,
+  `signatureKeyPair` and `securityState` in `profile.accountKeys`: the key for signing is encrypted
+  with the user key as well, and would stay encrypted with the key before.
 - A new version of every folder and every item of the vault, encrypted with the new key, with a new
   `revisionDate`. A rotation that does not have every one of them is not made: one that it left out
   would stay encrypted with a key that the vault no longer has. Nor is one in which an item changed
