@@ -555,7 +555,8 @@ mod tests {
 
         assert!(check_file_system(fs, scratch).is_empty());
         assert!(keys.contains(&"pm-27060-password-prelogin-from-sdk"));
-        assert!(!keys.contains(&"pm-30110-sdk-sends-api"));
+        assert!(keys.contains(&"pm-27278-v2-password-registration"));
+        assert!(!keys.contains(&"force-upgrade-v2-encryption"));
         assert!(is_answered("GET".to_owned(), vec!["sync".to_owned()]));
         assert!(!is_answered("GET".to_owned(), vec!["sends".to_owned()]));
     }

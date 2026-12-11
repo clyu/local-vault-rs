@@ -261,7 +261,8 @@ async fn the_rules_that_the_extension_checks_itself_against_are_there() {
     let keys: Vec<String> = Array::from(&flags).iter().filter_map(key_of).collect();
 
     assert_eq!(Array::from(&failures).length(), 0);
-    assert!(keys.iter().any(|key| key == "pm-30110-sdk-sends-api"));
+    assert!(keys.iter().any(|key| key == "force-upgrade-v2-encryption"));
+    assert!(!keys.contains(&"pm-27278-v2-password-registration".to_owned()));
     assert!(is_answered("GET", vec!["sync".to_owned()]));
     assert!(!is_answered("GET", vec!["sends".to_owned()]));
 }

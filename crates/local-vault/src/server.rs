@@ -68,14 +68,9 @@ pub const FLAGS_THAT_MUST_BE_OFF: &[FlagRule] = &[
         reason: "the SDK asks how a master key is derived",
     },
     FlagRule {
-        key: "pm-30110-sdk-sends-api",
-        clients: &[ClientKind::Browser],
-        reason: "the SDK makes the requests for Sends",
-    },
-    FlagRule {
         key: "pm-27278-v2-password-registration",
-        clients: &[ClientKind::Android, ClientKind::Browser],
-        reason: "the SDK registers accounts, with other keys",
+        clients: &[ClientKind::Android],
+        reason: "the SDK registers accounts",
     },
     FlagRule {
         key: "force-upgrade-v2-encryption",
